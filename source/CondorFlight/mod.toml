@@ -1,0 +1,5 @@
+name = "SterlingCondor"
+assets = [ "CondorPlumes.xml", "CondorPartsAssets.xml", "TalonEngineAssets.xml", "CondorAftAssets.xml", "CondorStrakeAssets.xml", "CondorUpperAssets.xml", "CondorDroneShipAssets.xml" ]
+
+[StarMap]
+EntryAssembly = "CondorFlight"
