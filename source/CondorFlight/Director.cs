@@ -8,7 +8,8 @@
 //   stage separation       inside the interstage looking up at the second stage
 //   second engine start    split view: stage 1 onboard | stage 2 looking back at the Anvil Vac
 //   booster flip           WB-57 IR on the booster, then back to the split view
-//   landing burn           drone ship (or landing zone) tracking cam full screen + booster onboard picture-in-picture
+//   landing burn           far landing tracker (3.5 km to the side) full screen + booster onboard picture-in-picture
+//   ~650 m + 3 s, landed   landing drone: circles the ship / pad, static framing, the booster drops into frame
 //   landed                 hold, then stage 2 until orbit
 // Cuts only, minimum 4 s per shot (phase cuts at MECO / separation / landing burn are immediate).
 // Runs only while the webcast is showing. Ctrl+Shift+C turns the cameras on/off, Ctrl+Shift+E the lens effects.
@@ -73,7 +74,7 @@ namespace CondorFlight
             if (!ReferenceEquals(_mission, Autopilot.Stack) || Autopilot.StackPhase is "IDLE" or "COUNTDOWN")
             {
                 _mission = Autopilot.Stack;
-                _flipShown = _flipSeen = _wbAscentShown = false; _farSinceSim = 0; _flipUntilSim = 0;
+                _flipShown = _flipSeen = _wbAscentShown = false; _farSinceSim = 0; _flipUntilSim = 0; _droneArmSim = -1;
             }
             _cloudTopM = CloudDeckTop();
             CameraRig.EngageMain();
@@ -125,12 +126,17 @@ namespace CondorFlight
                     _sepSim = _stackPhaseSim;
                     return Interstage(booster, upper, now);
                 case "LANDING BURN":
-                    urgent = inPh < 0.5;
-                    return Landing(booster, ds);
+                {
+                    // final landing: cut to the circling drone once the booster is low enough to drop into its frame
+                    // user: the first version cut ~3 s too early -> 3 s after the booster passes DroneCutM
+                    if (_droneArmSim < 0 && CameraRig.SiteHeight(booster) < DroneCutM) _droneArmSim = now;
+                    bool drone = _cur.A == Mount.Drone || (_droneArmSim >= 0 && now - _droneArmSim >= DroneDelayS);
+                    urgent = inPh < 0.5 || (drone && _cur.A != Mount.Drone);
+                    return drone ? DroneShot(booster, ds) : Landing(booster, ds);
+                }
                 case "LANDED":
                 case "BOOSTER DONE":
-                    if (inPh < 8 || ph == "LANDED") return new Plan(ds ? "drone ship cam (landed)" : "landing zone cam (landed)", Layout.Single,
-                                                                    ds && DroneShip.Alive ? Mount.ShipTrack : Mount.LzTrack, booster);
+                    if (inPh < 8 || ph == "LANDED") return DroneShot(booster, ds);   // keep circling the landed booster
                     if (upper != null && !upper.IsDisposed) return new Plan("stage 2", Layout.Single, Mount.S2Aft, upper);
                     return new Plan("landing zone", Layout.Single, ds && DroneShip.Alive ? Mount.ShipTrack : Mount.LzTrack, booster);
                 case "ABORTED":
@@ -142,9 +148,9 @@ namespace CondorFlight
             if (ph is "AERO" or "ENTRY BURN" && booster != null)
             {
                 double tb = Webcast.SecondsUntil("LANDBURN");
-                if (_cur.A is Mount.ShipTrack or Mount.LzTrack || (!double.IsNaN(tb) && tb <= LandingLead))
+                if (_cur.A is Mount.LandFar || (!double.IsNaN(tb) && tb <= LandingLead))
                 {
-                    urgent = _cur.A is not (Mount.ShipTrack or Mount.LzTrack);
+                    urgent = _cur.A is not Mount.LandFar;
                     return Landing(booster, ds);
                 }
             }
@@ -160,10 +166,17 @@ namespace CondorFlight
         }
 
         const double LandingLead = 2.0;   // seconds before the landing burn
+        const double DroneCutM = 650;     // booster height above the site that arms the landing drone cut...
+        const double DroneDelayS = 3.0;   // ...which happens this long after
+        static double _droneArmSim = -1;
 
+        static Plan DroneShot(Vehicle? booster, bool ds) =>
+            new Plan(ds ? "landing drone (drone ship)" : "landing drone (landing zone)", Layout.Single, Mount.Drone, booster);
+
+        // landing burn: the far tracker (user, 2026-12-02: replaces the deck camera looking up) + booster onboard PiP
         static Plan Landing(Vehicle? booster, bool ds) =>
-            new Plan(ds ? "drone ship cam + PiP" : "landing zone cam + PiP", Layout.SinglePip,
-                     ds && DroneShip.Alive ? Mount.ShipTrack : Mount.LzTrack, booster, Mount.BoosterDown, booster);
+            new Plan(ds ? "landing tracker (drone ship) + PiP" : "landing tracker (landing zone) + PiP", Layout.SinglePip,
+                     Mount.LandFar, booster, Mount.BoosterDown, booster);
 
         static Plan Interstage(Vehicle? booster, Vehicle? upper, double now) =>
             booster != null && upper != null && !upper.IsDisposed

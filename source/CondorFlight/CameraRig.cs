@@ -11,7 +11,7 @@ using KSA;
 
 namespace CondorFlight
 {
-    internal enum Mount { None, PadTrack, FarTrack, LzTrack, ShipTrack, Wb57, BoosterDown, InterstageUp, S2Aft }
+    internal enum Mount { None, PadTrack, FarTrack, LzTrack, ShipTrack, Wb57, BoosterDown, InterstageUp, S2Aft, Drone, LandFar }
 
     /// one camera: its mount, what it tracks, and the anchor fixed when the shot started
     internal sealed class Cam
@@ -24,6 +24,7 @@ namespace CondorFlight
         public double AnchorSim;      // sim time the anchor was set
         public double Len = 70;       // tracked vehicle length, m (auto framing)
         public double Fov = 50;
+        public double Orbit0;         // drone: orbit angle at the start of the shot (rad, from east toward north)
         public bool Same(Mount m, Vehicle? t) => M == m && ReferenceEquals(T, t);
     }
 
@@ -40,6 +41,12 @@ namespace CondorFlight
     {
         public const double MastM = 60;             // ground cameras sit this far above the terrain / sea (30 m was still in the trees at LC-39A)
         public const double WbAltM = 15000;         // WB-57 altitude
+        // landing drone (user, 2026-12-02): hovers off the landing site and slowly circles it; does not track the booster.
+        // Framed so the booster drops in from the top of the frame and the whole booster + ship / pad fit once landed.
+        // landing-burn tracker (user, 2026-12-02, replaces the deck camera looking up): a long lens on a mast / boat
+        // a few km to the side of the landing site, so the landing burn lighting is in frame
+        public const double LandFarM = 3500, LandFarUpM = 40;
+        public const double DroneRadiusM = 320, DroneHeightM = 70, DroneLookUpM = 45, DroneFovDeg = 38, DroneDegPerS = 2.0;
         public static readonly Cam Main = new();
         public static readonly Panel[] Panels = { new(), new() };
         public static bool Engaged;
@@ -129,6 +136,31 @@ namespace CondorFlight
                 case Mount.PadTrack: c.AnchorCcf = GroundDir(cel, pad, -150, -550); break;        // close, beside the pad
                 case Mount.FarTrack: c.AnchorCcf = GroundDir(cel, pad, 2500, -7000); break;       // side-on, a little downrange
                 case Mount.LzTrack: c.AnchorCcf = GroundDir(cel, pad, -300, 650); break;          // landing zone (RTLS lands on the pad)
+                case Mount.LandFar:
+                {
+                    // side-on to the booster's sideways motion, a little behind the site as seen along it
+                    var site = DroneSiteCcf(cel);
+                    if (site == null) break;
+                    var (upS, eastS, northS) = SiteFrame(site.Value);
+                    var vCcf = ToCcfDir(cel, t.GetVelocityEcl() - cel.GetVelocityEcl());
+                    var h = V.Sub(vCcf, V.Mul(upS, V.Dot(vCcf, upS)));
+                    var hd = V.Len(h) > 1 ? V.Norm(h) : eastS;
+                    var side = V.Norm(V.Cross(upS, hd));
+                    c.AnchorCcf = V.Add(V.Mul(side, LandFarM), V.Mul(hd, -0.25 * LandFarM));   // offset from the site, planet fixed
+                    break;
+                }
+                case Mount.Drone:
+                {
+                    // start side-on to the booster's sideways motion (it crosses the frame instead of coming at us)
+                    var site = DroneSiteCcf(cel);
+                    if (site == null) break;
+                    var (upS, eastS, northS) = SiteFrame(site.Value);
+                    var vCcf = ToCcfDir(cel, t.GetVelocityEcl() - cel.GetVelocityEcl());
+                    var h = V.Sub(vCcf, V.Mul(upS, V.Dot(vCcf, upS)));
+                    var side = V.Len(h) > 1 ? V.Norm(V.Cross(upS, h)) : V.Norm(V.Add(eastS, northS));
+                    c.Orbit0 = Math.Atan2(V.Dot(side, northS), V.Dot(side, eastS));
+                    break;
+                }
                 case Mount.Wb57:
                 {
                     // aircraft 30 km to the side, slightly behind, at 15 km, drifting downrange at 160 m/s
@@ -180,6 +212,40 @@ namespace CondorFlight
                     target = TrackPoint(t, c.Len);
                     up = upS;
                     fov = AutoFov(c.Len, (target - pos).Length(), 0.45, 2.0, 60);
+                    break;
+                }
+                case Mount.LandFar:
+                {
+                    if (c.Body == null) return false;
+                    var siteCcf = DroneSiteCcf(c.Body);
+                    if (siteCcf == null) return false;
+                    var c2e = c.Body.GetCcf2Cce();
+                    var spot = V.Add(siteCcf.Value, c.AnchorCcf);
+                    var dirCcf = V.Norm(spot);
+                    var dirCce = Double3Ex.Transform(dirCcf, c2e);
+                    pos = GroundPoint(c.Body, dirCcf, dirCce) + dirCce * LandFarUpM;
+                    target = TrackPoint(t, c.Len);
+                    up = dirCce;
+                    fov = AutoFov(c.Len, (target - pos).Length(), 0.35, 0.4, 20);
+                    break;
+                }
+                case Mount.Drone:
+                {
+                    if (c.Body == null) return false;
+                    var siteCcf = DroneSiteCcf(c.Body);
+                    if (siteCcf == null) return false;
+                    var (upS, eastS, northS) = SiteFrame(siteCcf.Value);
+                    double ang = c.Orbit0 + (Autopilot.Now - c.AnchorSim) * DroneDegPerS * Math.PI / 180;
+                    var offCcf = V.Add(V.Mul(upS, DroneHeightM), V.Add(V.Mul(eastS, Math.Cos(ang) * DroneRadiusM), V.Mul(northS, Math.Sin(ang) * DroneRadiusM)));
+                    var c2e = c.Body.GetCcf2Cce();
+                    var site = c.Body.GetPositionEcl() + Double3Ex.Transform(siteCcf.Value, c2e);
+                    pos = site + Double3Ex.Transform(offCcf, c2e);
+                    up = Double3Ex.Transform(upS, c2e);
+                    target = site + up * DroneLookUpM;
+                    // a hovering drone: slow, small sway (no booster tracking)
+                    double rt = Clock.Elapsed.TotalSeconds;
+                    pos += up * (1.2 * Math.Sin(rt * 0.33)) + Double3Ex.Transform(eastS, c2e) * (0.8 * Math.Sin(rt * 0.21 + 1.1));
+                    fov = DroneFovDeg;
                     break;
                 }
                 case Mount.Wb57:
@@ -271,6 +337,10 @@ namespace CondorFlight
                     if (ph == "IGNITION") return 0.01;
                     if (ph == "ASCENT" && sincePh < 12) return 0.015 * (1 - sincePh / 12);
                     return 0;
+                case Mount.LandFar:
+                    return 0;                                                           // long lens on a stable mount
+                case Mount.Drone:
+                    return ph == "LANDED" && sincePh < 1.0 ? 0.02 * (1 - sincePh) : 0;   // hovering drone: only a touchdown bump
                 case Mount.ShipTrack:
                 case Mount.LzTrack:
                 {
@@ -341,6 +411,40 @@ namespace CondorFlight
             try { r = Math.Max(r, DroneShip.SeaRadius(cel, dirCcf)); } catch { }
             return c + dirCce * r;
         }
+
+        /// landing site, planet fixed: the drone ship (its position) or the pad's ground point
+        public static double3? DroneSiteCcf(Celestial cel)
+        {
+            if (Autopilot.Cfg.Droneship)
+            {
+                var ship = DroneShip.Ship;
+                if (ship == null || ship.IsDisposed) return null;
+                return ToCcf(cel, ship.GetPositionEcl());
+            }
+            if (V.Len(Autopilot.PadCcf) < 1) return null;
+            var dirCcf = V.Norm(Autopilot.PadCcf);
+            var dirCce = Double3Ex.Transform(dirCcf, cel.GetCcf2Cce());
+            return ToCcf(cel, GroundPoint(cel, dirCcf, dirCce));
+        }
+
+        /// height of a vehicle above the landing site (m), NaN if unknown
+        public static double SiteHeight(Vehicle? v)
+        {
+            if (v == null || v.IsDisposed || v.Orbit?.Parent is not Celestial cel) return double.NaN;
+            var s = DroneSiteCcf(cel);
+            if (s == null) return double.NaN;
+            var p = ToCcf(cel, v.GetPositionEcl());
+            return V.Dot(V.Sub(p, s.Value), V.Norm(s.Value));
+        }
+
+        static (double3 up, double3 east, double3 north) SiteFrame(double3 ccf)
+        {
+            var up = V.Norm(ccf);
+            var east = V.Norm(V.Cross(new double3(0, 0, 1), up));
+            return (up, east, V.Cross(up, east));
+        }
+
+        static double3 ToCcfDir(Celestial cel, double3 eclDir) => Double3Ex.Transform(eclDir, cel.GetCcf2Cce().Inverse());
 
         static bool Finite(double3 v) => double.IsFinite(v.X) && double.IsFinite(v.Y) && double.IsFinite(v.Z);
     }

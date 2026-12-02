@@ -32,6 +32,14 @@ namespace CondorFlight
         public double LegDeployBelow = 600;        // ...or by this height of the pads above the ground
         public double LandSwitchSpeed = 0;         // landing burn: drop from EnginesLandStart to EnginesLandFinal by this sink speed (max)
         public double LandFinalPhaseM = 150;       // ...the final set flies roughly this last stretch (switch speed adapts to the mass)
+        public bool LandThrustSteerOnly;           // landing burn: always steer on thrust (no reversed aero sign above ~4 kPa)
+        // drone ship entry burn: 0 = old "cut when the impact is on the ship"; > 0 = always slow to this speed (m/s) and
+        // steer the impact onto the ship by leaning the burn (toward horizontal retro = shorter, toward up = longer)
+        public double EntryTargetSpeed = 0;
+        public double EntryLeanDegPerKm = 6, EntryMaxLeanDeg = 30;
+        public double BurnCarrySec = 3.6;          // aero phase below 5 km: aim past the target by sideways speed x this
+                                                   // (Sparrow: the landing burn stalls short); negative = aim short
+        public double MinThrottle = 0;            // engines' lowest throttle while lit (KSA MinimumThrottle); below it: off
         // aerodynamic descent
         public double AeroMaxTiltDeg = 15;         // most body tilt the aero steering asks for
         public double AeroGainHigh = 40, AeroGainLow = 12;   // metres of predicted miss per degree of tilt (high / low air)
@@ -68,21 +76,34 @@ namespace CondorFlight
             BoosterKey = "CondorAftSectionPart", S1Tank = "CondorS1TankPart", SepPart = "CondorForwardModulePart",
             S2Tank = "CondorS2Part", UpperEngine = "AerieVacPart", Fairing = "CondorFairingHalfPart",
             FinDeployAnim = null, LegAnim = "CondorAft_LegAnimation",
-            BoosterParts = new() { "CondorAftSectionPart", "CondorS1TankPart", "CondorForwardModulePart", "CondorFinPart", "CondorStrakePart", "TalonEnginePart" },
+            BoosterParts = new() { "CondorAftSectionPart", "CondorS1TankPart", "CondorS1TankPartPlain", "CondorForwardModulePart", "CondorFinPart", "CondorStrakePart", "TalonEnginePart" },
             EnginesAll = 7, EnginesBoostback = 3, EnginesEntry = 3, EnginesLandStart = 3, EnginesLandFinal = 1,
             EngineSlN = 2450e3, Ve = 3000, MeasureThrust = true,
             UpperIsp = 440, UpperThrustFallbackN = 1420e3,
             SetEngines = TalonSet,
             CdA = 45, BellsBelowKey = 6.07, LegClearance = 0.98, LegDeployDelay = 0, LegDeployBelow = 1500,
-            LandSwitchSpeed = 60, LandFinalPhaseM = 150,
+            LandSwitchSpeed = 60, LandFinalPhaseM = 150, LandThrustSteerOnly = true,
             // the booster flies its descent on the strakes (user, 2026-11-29: strakes at KSA 0 / 180 deg, i.e. along
             // body +-Y, so their lift acts along body Z): roll them into the correction plane, allow more tilt
             AeroMaxTiltDeg = 20, StrakeLiftAxis = 'Z',
             // flight 3: with strake lift the Sparrow's 40 -> 12 m/deg step at 10 km made it overshoot back and forth
             // (miss -448 / +25 / -350 m, tilt 0 <-> 14 deg) from 9.8 km down to ~3 km: gentler, blended, smoothed
-            AeroGainHigh = 90, AeroGainLow = 35, AeroGainBlend = true, AeroTiltTau = 1.5,
+            // 2026-12-01/02 (4 drone ship flights): every one left the aero phase 30-75 m long; below ~9 km 35 m/deg asked
+            // for 1-2 deg, which gave ~0 m/s2 side force (12-20 km at 8-12 deg gave 5-14 m/s2). 20 m/deg at low air.
+            AeroGainHigh = 90, AeroGainLow = 20, AeroGainBlend = true, AeroTiltTau = 1.5,
             AlignShipAtMeco = true,
-            SepAltKm = 85f, ShipKm = 600f, ShipKmMin = 300f, ShipKmMax = 900f, OvershootKm = 2f, AsdsOvershootKm = 3f,
+            // 2026-12-02 tests: the "on target" cut left the booster at 1440 m/s (q 122 kPa, landed 219 m off) and, at
+            // 700 km, after 2 s at 2350 m/s (broke up in the air). Always slow to 1000 m/s; aim MECO a bit further past
+            // the ship (best flight so far: MECO +10 km, 0.7 m off) and steer the impact with the burn's lean.
+            EntryTargetSpeed = 1000, EntryLeanDegPerKm = 10,
+            // Talon MinimumThrottle 0.40 (TalonEngineAssets.xml): "throttle 0" with the engine lit is still 40 %, which
+            // on a near-empty booster is more than its weight - it lifted off the deck again (2026-12-02 900 km tests)
+            MinThrottle = 0.40,
+            // 2026-12-02 480 km runs: aimed 146-250 m past the ship (Sparrow's +3.6 s carry), lit ~40 m/s sideways and the
+            // burn carried another ~100 m long (peak 186-200 m, landed 96-112 m long). The Condor's burn carries LONG by
+            // about 2.4 s x sideways speed, so aim that much short.
+            BurnCarrySec = -2.4,
+            SepAltKm = 85f, ShipKm = 600f, ShipKmMin = 300f, ShipKmMax = 900f, OvershootKm = 2f, AsdsOvershootKm = 6f,
             UpperEngineName = "Aerie Vac",
             // outside the 7 m hull (tank r 3.5, S2 skirt r 3.4): the Sparrow numbers put the cameras inside the Condor
             CamBoosterDown = new[] { -2.0, 4.4, -100, 10.5 },

@@ -41,7 +41,7 @@ namespace CondorFlight
         // droneship landing (no boostback): the ship waits ShipKm downrange on the launch azimuth
         public bool Droneship;
         public float ShipKm = 480f;
-        public float AsdsOvershootKm = 3f;    // MECO aims the impact this far past the ship; the entry burn pulls it back
+        public float AsdsOvershootKm = 6f;    // MECO aims the impact this far past the ship; the entry burn pulls it back
     }
 
     internal static class Autopilot
@@ -532,6 +532,9 @@ namespace CondorFlight
         }
 
         /// fill fraction of the tanks on parts with this id (-1: no such tank)
+        /// a tank part or one of its livery variants (CondorS1TankPart / CondorS1TankPartPlain)
+        static bool IsTank(string? id, string tankPartId) => id != null && id.StartsWith(tankPartId, StringComparison.Ordinal);
+
         public static double FillFraction(Vehicle v, string tankPartId)
         {
             var tree = v.Parts;
@@ -539,7 +542,7 @@ namespace CondorFlight
             double sum = 0; int n = 0;
             var tanks = tree.Tanks.Modules;
             for (int i = 0; i < tanks.Length; i++)
-                if (tanks[i].Parent?.FullPart?.Template?.Id == tankPartId) { sum += tanks[i].FilledFraction(states); n++; }
+                if (IsTank(tanks[i].Parent?.FullPart?.Template?.Id, tankPartId)) { sum += tanks[i].FilledFraction(states); n++; }
             return n == 0 ? -1 : sum / n;
         }
 
@@ -556,7 +559,7 @@ namespace CondorFlight
             double kg = 0;
             var tanks = tree.Tanks.Modules;
             for (int i = 0; i < tanks.Length; i++)
-                if (tanks[i].Parent?.FullPart?.Template?.Id == tankPartId) kg += tanks[i].ComputeSubstanceMass(states);
+                if (IsTank(tanks[i].Parent?.FullPart?.Template?.Id, tankPartId)) kg += tanks[i].ComputeSubstanceMass(states);
             return kg;
         }
     }
@@ -618,10 +621,10 @@ namespace CondorFlight
         static double Ve => Autopilot.P.Ve;
         static int EnginesAll => Autopilot.P.EnginesAll;
         static bool _thrustMeasured;
-        static int _landEng;
+        static int _landEng; static bool _landCut; static double _landCutAt = -1; static int _landRelights;
         static bool _maxQ, _finsOut, _legsOut, _entryDone, _bbLow;
         static bool _maxQEv; static double _qPeak;
-        static double _pitchBias, _entryStartSpeed;
+        static double _pitchBias, _entryStartSpeed, _lastEntryLog, _entryLean; static bool _entryLit;
         static double _phaseFlag;
         static double3 _bbDir;
 
@@ -712,7 +715,7 @@ namespace CondorFlight
             switch (ph)
             {
                 case "COUNTDOWN":
-                    _maxQ = _finsOut = _legsOut = _entryDone = _bbLow = false;
+                    _maxQ = _finsOut = _legsOut = _entryDone = _bbLow = false; _iipRate = 0;
                     _maxQEv = false; _qPeak = 0;
                     _pitchBias = 0; _beta = 0; _betaDense = 0; _havePrev = false; _steerSign = 1; _lastSteerMiss = -1;
                     _haveAeroAcc = false; _lastAeroDiag = 0; _thrustMeasured = false; _landEng = Autopilot.P.EnginesLandStart; _haveWantF = false;
@@ -776,9 +779,14 @@ namespace CondorFlight
                     bool shipCut = false;
                     if (Autopilot.Cfg.Droneship && tPh > 60 && n.Vz > 0)
                     {
-                        UpdateDownrange(n, pad);
+                        // every frame once within 60 km, and lead the cut by one frame of impact motion: under time warp
+                        // (2026-12-02) the 0.5 s update let the impact run 46 km past the aim before MECO
+                        double prevIip = _iipKm, prevT = _lastIip;
+                        UpdateDownrange(n, pad, _iipKm > _shipKm - 60);
+                        double rate = Autopilot.Now - prevT > 1e-3 && prevT > 0 ? (_iipKm - prevIip) / (Autopilot.Now - prevT) : 0;
+                        if (rate > 0 && rate < 50) _iipRate = rate;
                         Autopilot.Telemetry += $"  impact {_iipKm:0} km / ship {_shipKm:0} km (+{Autopilot.Cfg.AsdsOvershootKm:0})";
-                        shipCut = _iipKm >= _shipKm + Autopilot.Cfg.AsdsOvershootKm;
+                        shipCut = _iipKm + Math.Min(_iipRate * Math.Max(dt, 0.02), 2.0) >= _shipKm + Autopilot.Cfg.AsdsOvershootKm;   // lead at most 2 km (900 km test under warp cut 25 km short)
                     }
                     if (prop <= need || prop < 1000 || shipCut)
                     {
@@ -867,9 +875,18 @@ namespace CondorFlight
                     Autopilot.Point(v, want, StrakeRoll(v, want, n.Up), 5f);
                     Autopilot.FinsToward(v, want);
                     // entry burn (3 engines) protects the booster through the dense air
-                    if (!_entryDone && n.Vz < 0 && n.Alt < 60000 && n.Alt > 25000 && V.Len(n.VSurf) > 450)
+                    // ...and starts higher when it comes in fast: it has to be down to EntryTargetSpeed before ~30 km
+                    double entryTop = 60000;
+                    if (Autopilot.Cfg.Droneship && Autopilot.P.EntryTargetSpeed > 0 && n.Vz < 0)
                     {
-                        _entryStartSpeed = V.Len(n.VSurf);
+                        double aNet = Math.Max(Autopilot.P.EngineAccel(n.Mass, Autopilot.P.EnginesEntry) - 3.0, 5.0);
+                        double tBurn = (V.Len(n.VSurf) - Autopilot.P.EntryTargetSpeed) / aNet;
+                        double tTo30 = (n.Alt - 30000) / Math.Max(-n.Vz, 1);
+                        if (n.Alt < 90000 && tTo30 < tBurn * 1.4) entryTop = 90000;
+                    }
+                    if (!_entryDone && n.Vz < 0 && n.Alt < entryTop && n.Alt > 25000 && V.Len(n.VSurf) > 450)
+                    {
+                        _entryStartSpeed = V.Len(n.VSurf); _entryLean = 0; _entryLit = false;
                         Autopilot.SetStackPhase("ENTRY BURN");
                     }
                     LegsAndBurnCheck(v, n, bottom);
@@ -897,18 +914,43 @@ namespace CondorFlight
                         // ran 1.7 km short of the ship; the aero phase fixed that but arrived with 48 m/s sideways and the
                         // landing came down 132 m short. Once the impact is 0.5 km short, cut and leave the rest to the fins.
                         double alongKm = _iipKm - _shipKm;
-                        onTarget = tPh > 2 && alongKm <= 0.2 && (cm < 300 || alongKm <= -0.5);
-                        if (onTarget && cm >= 300) Autopilot.Event($"entry burn cut before cross-range nulled ({cm:0} m across) to stop the impact running short");
+                        if (Autopilot.P.EntryTargetSpeed > 0)
+                        {
+                            // lean the burn in the vertical plane: toward horizontal retro kills downrange speed (impact
+                            // comes shorter), toward up kills sink (longer flight, impact goes further)
+                            UpdateDownrange(n, pad, true); alongKm = _iipKm - _shipKm;
+                            var hRetro = V.Mul(hvd, -1.0);
+                            var perp = V.Sub(hRetro, V.Mul(retro, V.Dot(hRetro, retro)));
+                            double leanWant = Math.Clamp(alongKm * Autopilot.P.EntryLeanDegPerKm, -Autopilot.P.EntryMaxLeanDeg, Autopilot.P.EntryMaxLeanDeg);
+                            _entryLean += (leanWant - _entryLean) * Math.Min(dt / 1.0, 1.0);   // smooth: the engines cut > 20 deg off
+                            double lean = _entryLean;
+                            if (V.Len(perp) > 1e-3) retro = V.Norm(V.Add(retro, V.Mul(V.Norm(perp), Math.Tan(lean * Math.PI / 180))));
+                            Autopilot.Telemetry += $"  lean {lean:+0;-0} deg";
+                            if (Autopilot.Now - _lastEntryLog > 2) { _lastEntryLog = Autopilot.Now; Autopilot.Event($"entry burn: {V.Len(n.VSurf):0} m/s, alt {n.Alt / 1000:0.0} km, impact {alongKm:+0.00;-0.00} km along, {cm / 1000:0.00} km across, lean {lean:+0;-0} deg"); }
+                        }
+                        else
+                        {
+                            onTarget = tPh > 2 && alongKm <= 0.2 && (cm < 300 || alongKm <= -0.5);
+                            if (onTarget && cm >= 300) Autopilot.Event($"entry burn cut before cross-range nulled ({cm:0} m across) to stop the impact running short");
+                        }
                     }
                     Autopilot.Point(v, retro, n.Up, 5f);
                     Autopilot.FinsToward(v, retro);
                     Autopilot.EngineSet(v, Autopilot.P.EnginesEntry);
-                    Autopilot.SetEngine(v, n.AngleTo(retro) < 20, 1f);
+                    // light once pointed (< 20 deg), then stay lit unless it swings far off (> 40 deg): no rapid relights
+                    double offAxis = n.AngleTo(retro);
+                    if (!_entryLit && offAxis < 20) _entryLit = true;
+                    else if (_entryLit && offAxis > 40) _entryLit = false;
+                    Autopilot.SetEngine(v, _entryLit, 1f);
                     double sp = V.Len(n.VSurf);
                     double minFrac = Autopilot.Cfg.Droneship ? 0.35 : 0.65;
                     if (onTarget) Autopilot.Event($"entry burn cut on target: impact {_iipKm - _shipKm:+0.0;-0.0} km from the ship");
-                    if (onTarget || sp < Math.Max(_entryStartSpeed * minFrac, Autopilot.Cfg.Droneship ? 350 : 450) || n.Alt < 25000 || tPh > (Autopilot.Cfg.Droneship ? 60 : 40))
+                    bool slowEnough = Autopilot.Cfg.Droneship && Autopilot.P.EntryTargetSpeed > 0
+                        ? sp < Autopilot.P.EntryTargetSpeed
+                        : sp < Math.Max(_entryStartSpeed * minFrac, Autopilot.Cfg.Droneship ? 350 : 450);
+                    if (onTarget || slowEnough || n.Alt < 25000 || tPh > (Autopilot.Cfg.Droneship ? 90 : 40))
                     {
+                        if (Autopilot.Cfg.Droneship) Autopilot.Event($"entry burn cut: {sp:0} m/s at {n.Alt / 1000:0.0} km after {tPh:0} s, impact {_iipKm - _shipKm:+0.00;-0.00} km from the ship");
                         Autopilot.SetEngine(v, false, 0f);
                         _entryDone = true;
                         Autopilot.SetStackPhase("AERO");
@@ -978,7 +1020,7 @@ namespace CondorFlight
                 Webcast.Predict("LANDBURN", eta);
                 Webcast.Predict("LANDING", eta + 2 * (stop + 20) / vd);
             }
-            if (allowed && n.Vz < -5 && stop >= bottom - 20) { _landEng = Autopilot.P.EnginesLandStart; Autopilot.SetStackPhase("LANDING BURN"); }
+            if (allowed && n.Vz < -5 && stop >= bottom - 20) { _landEng = Autopilot.P.EnginesLandStart; _landCut = false; _landCutAt = -1; _landRelights = 0; Autopilot.SetStackPhase("LANDING BURN"); }
         }
 
         static double OneEngineAccel(Nav n) => EngineN / Math.Max(n.Mass, 1000);
@@ -1042,6 +1084,16 @@ namespace CondorFlight
             double thr;
             // 'bottom' is the engine bells; the leg pads reach ~4.1 m below them (flight 6: bells 4.4 m up, pads 0.3 m)
             double padH = bottom - LegClearance;
+            // the lowest deployed foot (physics ray): with a few degrees of tilt one foot is ~1-2 m lower than the centre
+            // estimate (2026-12-02 RTLS: one leg hit first at 3.9 m/s, 1425 kN, part of the booster broke off)
+            bool anyLegTouched = false; double footH = double.PositiveInfinity;
+            foreach (var l in LegRegistry.Legs.Values)
+            {
+                if (l.Module?.Parent?.FullPart?.Tree != v.Parts) continue;
+                if (l.Engaged || l.TouchSpeed > 0) anyLegTouched = true;
+                if (l.Settled && l.RayGround && !double.IsInfinity(l.Height)) footH = Math.Min(footH, l.Height - l.Settings.TravelM);
+            }
+            if (footH < padH) padH = Math.Max(footH, 0.0);
             if (padH > 4 && _landEng > P.EnginesLandFinal)
             {
                 // Condor first phase (user: starts on 3, down to 1 for the touchdown): brake on the big set to
@@ -1075,8 +1127,32 @@ namespace CondorFlight
                 // to the deck centre, slowing right before touchdown)
                 double sink = Math.Clamp(Autopilot.Cfg.FinalSinkMs + padH * 0.15, Autopilot.Cfg.FinalSinkMs, 2.5);
                 thr = hover + 0.08 * (-sink - n.Vz);
+                // engines with a minimum throttle above hover (a light Condor: one Talon at 40 % out-lifts it) cannot
+                // hold a sink rate: keep the constant-deceleration law right down to contact (hoverslam)
+                if (P.MinThrottle > 0 && hover < P.MinThrottle)
+                {
+                    double hc = Math.Max(padH - 0.4, 0.2);   // reach the touchdown speed a little before the feet touch (throttle lag)
+                    thr = ((vDown * vDown - Autopilot.Cfg.FinalSinkMs * Autopilot.Cfg.FinalSinkMs) / (2 * hc) + n.G) / aMax;
+                }
             }
-            Autopilot.SetEngine(v, true, (float)Math.Clamp(thr, 0.0, 1.0));
+            // never climb: the braking laws above use vDown^2, so a booster that is rising reads as "needs braking" and
+            // throttles UP (Condor 2026-12-02 10:50: settled in the water 24 m off the deck, bobbed up, thr 0.9 and
+            // climbed past 3 km). Slower than the touchdown sink or rising: no more than hover; rising fast: engines idle.
+            if (vDown < Autopilot.Cfg.FinalSinkMs && hover >= P.MinThrottle) thr = Math.Min(thr, hover * 0.9);
+            if (n.Vz > 1.0) thr = 0;
+            // the engines cannot throttle below MinThrottle: asking for less means shutting them down (otherwise the
+            // "idle" engine keeps pushing at its minimum and, light on propellant, lifts the booster back up)
+            // engines stay lit for the whole burn at MinThrottle..1 (user: a real engine cannot relight over and over).
+            // Only if the booster is climbing they shut down; one relight is allowed, no sooner than 4 s later.
+            if (P.MinThrottle > 0)
+            {
+                if (!_landCut && n.Vz > 1.0 && anyLegTouched) { _landCut = true; _landCutAt = Autopilot.Now; _landRelights = 1; Autopilot.Event("landing burn: feet down, engines off"); }
+                else if (!_landCut && n.Vz > 1.0) { _landCut = true; _landCutAt = Autopilot.Now; Autopilot.Event($"landing burn: climbing at {padH:0.0} m, engines off"); }
+                else if (_landCut && n.Vz < -3.0 && padH > 15 && _landRelights < 1 && Autopilot.Now - _landCutAt > 4.0)
+                { _landCut = false; _landRelights++; Autopilot.Event($"landing burn: relight at {padH:0} m"); }
+                Autopilot.SetEngine(v, !_landCut, _landCut ? 0f : (float)Math.Clamp(Math.Max(thr, P.MinThrottle), 0.0, 1.0));
+            }
+            else Autopilot.SetEngine(v, true, (float)Math.Clamp(thr, 0.0, 1.0));
 
             // steering: retrograde (+ target correction) high up, upright with horizontal-velocity kill low down
             var hv = n.Horizontal(n.VSurf);
@@ -1090,17 +1166,22 @@ namespace CondorFlight
             // position/velocity hold, approach speed capped (flight 3: chased a target 150 m away and touched down at 7.9 m/s sideways)
             var vDes = V.Mul(toPad, 0.22);
             double vDesLen = V.Len(vDes);
-            if (vDesLen > MaxHoldApproach) vDes = V.Mul(vDes, MaxHoldApproach / vDesLen);
+            double maxApp = P.LandThrustSteerOnly ? Math.Clamp(2.5 + bottom * 0.05, 2.5, 10.0) : MaxHoldApproach;   // Condor: 40-160 m off at ignition (2026-12-02), 4 m/s was too slow to get back
+            if (vDesLen > maxApp) vDes = V.Mul(vDes, maxApp / vDesLen);
             var aHold = V.Mul(V.Sub(vDes, hv), 0.9);
             double w = Math.Clamp((bottom - 60) / 150.0, 0, 1);
             var aH = V.Add(V.Mul(aZem, w), V.Mul(aHold, 1 - w));
             double maxTiltDeg = bottom > 200 ? 12.0 : 5.0 + 7.0 * bottom / 200.0;
+            // stand up for the touchdown: tilt makes one foot land first and take the whole load
+            if (P.LandThrustSteerOnly && padH < 25) maxTiltDeg = Math.Min(maxTiltDeg, 1.0 + 4.0 * Math.Max(padH, 0) / 25.0);
             // thick air: body + fin lift from the tilt outweighs its thrust component and pushes the OTHER way (flight 1
             // tilted back ~10 deg to brake and flew 52 m past; flight 3 stayed upright and drag stopped it 134 m short).
             // So above ~7 kPa steer like the aero phase (reversed sign, max 6 deg); thrust steering again below 4 kPa.
             double qk = n.Q / 1000.0;
-            double steerSign = 1.0 - 2.0 * Math.Clamp((qk - 4.0) / 3.0, 0, 1);
-            if (qk > 4) maxTiltDeg = Math.Min(maxTiltDeg, 6.0);
+            // Condor: the reversed sign was wrong in every logged landing burn (0 of 8 log lines at 6-18 kPa moved toward
+            // the pad, 2026-12-01/02): with 3 Talons lit, thrust beats the body lift, so it steers on thrust throughout
+            double steerSign = P.LandThrustSteerOnly ? 1.0 : 1.0 - 2.0 * Math.Clamp((qk - 4.0) / 3.0, 0, 1);
+            if (qk > 4) maxTiltDeg = Math.Min(maxTiltDeg, P.LandThrustSteerOnly ? 10.0 : 6.0);
             aH = V.Mul(aH, steerSign);
             double maxTilt = maxTiltDeg * Math.PI / 180;
             double aT = Math.Max(aMax * Math.Max(thr, 0.3), 1.0);
@@ -1128,6 +1209,11 @@ namespace CondorFlight
             // (flight 6 sat on the deck at 4.4 m with the engine still running)
             if (padH < 1.0 && Math.Abs(n.Vz) < 0.3) { if (_restSince < 0) _restSince = Autopilot.Now; } else _restSince = -1;
             bool resting = _restSince >= 0 && Autopilot.Now - _restSince > 0.5;
+            // ...or settled in the water beside the ship: pads within 1.5 m but bobbing (|vz| up to ~1 m/s), no leg
+            // contact (2026-12-02 10:50: never called touchdown, see the climb guard above)
+            if (padH < 1.5 && Math.Abs(n.Vz) < 1.5) { if (_floatSince < 0) _floatSince = Autopilot.Now; } else _floatSince = -1;
+            if (_floatSince >= 0 && Autopilot.Now - _floatSince > 1.0) resting = true;
+            if (_landCut && padH < 3.0) resting = true;   // stopped just above the deck and cut: it settles from here
             if ((legContact && n.Vz > -2.5) || resting || (bottom < 1.0 && Math.Abs(n.Vz) < 1.0))
             {
                 Autopilot.SetEngine(v, false, 0f);
@@ -1140,7 +1226,7 @@ namespace CondorFlight
         static double3 TargetNowCci(Nav n) => Autopilot.Cfg.Droneship ? DroneShip.DeckCci(n) : PadNowCci(n);
         static double TargetRadius(Nav n) => Autopilot.Cfg.Droneship ? V.Len(DroneShip.DeckCci(n)) : Autopilot.PadRadius;
 
-        static double _iipKm, _shipKm, _lastIip;
+        static double _iipKm, _shipKm, _lastIip, _iipRate;
         static double _steerSign = 1, _lastSteerMiss = -1, _lastSteerCheck;
         /// downrange (great circle from the pad) of the drag-aware impact point and of the target
         static void UpdateDownrange(Nav n, double3 target, bool force = false)
@@ -1200,7 +1286,7 @@ namespace CondorFlight
         const double BurnCarrySeconds = 3.6;   // aim past the target by sideways speed x this (landing-burn drag loss)
         static double LegDeployDelay => Autopilot.P.LegDeployDelay;   // s after landing-burn ignition (Sparrow 1.5)
         static double LegClearance => Autopilot.P.LegClearance;       // m from the engine bells down to the deployed leg pads (Sparrow 4.1)
-        static double _restSince = -1;
+        static double _restSince = -1, _floatSince = -1;
         const double MaxHoldApproach = 4.0;    // m/s; fastest sideways approach the low-altitude hold asks for
 
         static double3 _corrDir;
@@ -1236,7 +1322,7 @@ namespace CondorFlight
             {
                 // cap was 100 m: 2026-11-25 19:20 the booster came in at ~48 m/s sideways, wanted ~170 m, got 100 and
                 // landed 132 m short. 250 m covers ~70 m/s.
-                double carry = Math.Clamp(V.Len(n.Horizontal(n.VSurf)) * BurnCarrySeconds, 0, 250);
+                double carry = Math.Clamp(V.Len(n.Horizontal(n.VSurf)) * Autopilot.P.BurnCarrySec, -250, 250);
                 shortM = -carry * Math.Clamp((5000 - n.Alt) / 2000.0, 0, 1);
                 var padUp = V.Norm(aim);
                 var back = V.Norm(V.Sub(hdir, V.Mul(padUp, V.Dot(hdir, padUp))));
