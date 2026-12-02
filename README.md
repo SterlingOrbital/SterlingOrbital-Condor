@@ -13,7 +13,7 @@ site (RTLS) or on the drone ship.
 One mod folder, `SterlingCondor`, with everything in it:
 
 - **Parts:** aft module with 6 deploying landing legs, first stage (methalox, ~1,000 t propellant), 2 strakes for
-  lift on descent, forward module with attitude thrusters and stage pushers, 4 all-moving forward fins, second stage
+  lift on descent (the first stage also comes in a plain white variant: switch with < > or V in the editor), forward module with attitude thrusters and stage pushers, 4 all-moving forward fins, second stage
   (hydrolox, attitude thrusters), payload adapter and 7 m fairing halves.
 - **Engines:** the Talon (methane + LOX, sea level, 7 on the first stage) and the Aerie Vac (hydrogen + LOX, vacuum,
   2 on the second stage).
@@ -43,7 +43,7 @@ both share the **Sterling Orbital** menu.
 
 ## Flying a mission
 
-1. Build the Condor in the editor: Talon engines on the aft module, aft module, first stage with the 2 strakes,
+1. Build the Condor in the editor, bottom to top: aft module with the 7 Talon engines, first stage with the 2 strakes,
    forward module with the 4 forward fins, second stage with the 2 Aerie Vac engines, payload adapter, your payload,
    fairing halves.
 2. Put it on the pad at **KSC (LC-39A)**. Automated flights are KSC-only in this version; other launch sites show a
@@ -60,7 +60,8 @@ both share the **Sterling Orbital** menu.
 
 During a mission the webcast directs its own cameras and cuts between shots on mission events: pad and tracking
 cameras for liftoff, a chase view of the ascent, onboard views at stage separation, a second-stage view, split
-screen for the booster and second stage, and the landing camera on the pad or the drone ship.
+screen for the booster and second stage, a long-lens tracking camera that catches the landing burn, and a drone
+that circles the drone ship or landing zone for the touchdown.
 
 - **Sterling Orbital** menu > **Webcast Cameras** (Ctrl+Shift+C) turns the camera direction on or off.
 - **Sterling Orbital** menu > **Webcast Lens Effects** (Ctrl+Shift+E) turns the lens flare and camera effects on or
@@ -70,7 +71,6 @@ screen for the booster and second stage, and the landing camera on the pad or th
 
 - **The guidance system is not perfect, but excitement is guaranteed.**
 - Automated flights only from KSC for now.
-- The small onboard picture-in-picture view during the landing burn shows no engine plumes (a game limitation).
 
 ## License
 
