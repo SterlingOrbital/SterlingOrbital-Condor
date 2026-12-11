@@ -1,8 +1,8 @@
-# Sterling Orbital: Condor (v1.0.0)
+# Sterling Orbital: Condor (v1.0.1)
 
 ![Condor above the clouds](condor_hero.jpg)
 
-**[Download the latest release](https://github.com/SterlingOrbital/SterlingOrbital-Condor/releases/latest)** (`SterlingCondor_v1.0.0.zip`)
+**[Download the latest release](https://github.com/SterlingOrbital/SterlingOrbital-Condor/releases/latest)** (`SterlingCondor_v1.0.1.zip`)
 
 A heavy reusable two-stage rocket for Kitten Space Agency, with its own engines, a drone ship, and flight software
 that flies the whole mission: ascent, staging, and a propulsive landing of the first stage either back at the launch
@@ -28,7 +28,7 @@ One mod folder, `SterlingCondor`, with everything in it:
 
 ## Requirements
 
-- Kitten Space Agency, build 2026.11.25.5949 or newer.
+- Kitten Space Agency, build 2026.12.7.6067 or newer.
 - The StarMap mod loader (the flight software is a StarMap mod).
 
 Condor runs on its own. It also runs side by side with
